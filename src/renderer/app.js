@@ -15,6 +15,8 @@ const fmtSize = b => b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1
 const ICON_OK = '<svg viewBox="0 0 12 12"><path d="M2.5 6.2 5 8.5l4.5-5"/></svg>';
 const ICON_NO = '<svg viewBox="0 0 12 12"><path d="M3.5 3.5l5 5M8.5 3.5l-5 5"/></svg>';
 const ICON_WARN = '<svg viewBox="0 0 12 12"><path d="M6 3v3.6M6 8.8v.1"/></svg>';
+const ICON_REPLY = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 4.2 2.5 8l4 3.8"/><path d="M3 8h6.5a4 4 0 0 1 4 4v.5"/></svg>';
+const replyBadge = (text = 'Reply', sm = false) => `<span class="reply-badge${sm ? ' sm' : ''}">${ICON_REPLY}${esc(text)}</span>`;
 
 const PRESETS = {
   gmail: { host: 'smtp.gmail.com', port: 465, security: 'ssl', imapHost: 'imap.gmail.com', imapPort: 993, imapSecurity: 'ssl', passLabel: 'App password', passPh: '16 characters from Google', userPh: 'you@gmail.com' },
@@ -438,7 +440,7 @@ $('#s-test').addEventListener('click', sendTest);
 
 /* ---------------- drafts ---------------- */
 const D = S.drafts;
-const sendableDrafts = () => D.list.filter(d => d.recipients.length && !d.unreadable && !d.replyBlocked);
+const sendableDrafts = () => D.list.filter(d => d.recipients.length && !d.unreadable);
 const selectedDrafts = () => sendableDrafts().filter(d => D.sel.has(d.uid));
 const addrShort = a => a.name ? a.name : a.address;
 function fmtWhen(t) {
@@ -480,30 +482,33 @@ function renderDrafts() {
     return draftState(`<svg viewBox="0 0 160 110" class="ill"><rect x="30" y="34" width="100" height="64" rx="6"/><path d="M30 46l14-20h72l14 20"/><path d="M62 66h36"/></svg><h3>Your Drafts folder is empty</h3><p>Write emails in Gmail or your mail app and leave them as drafts. They show up here after you click Refresh.</p>`);
   }
   const ok = sendableDrafts(), flagged = D.list.length - ok.length, sel = selectedDrafts();
+  const replies = D.list.filter(d => d.isReply).length;
+  const selReplies = sel.filter(d => d.isReply).length;
   const rcpts = sel.reduce((n, d) => n + d.recipients.length, 0);
   $('#d-summary').innerHTML = `<label class="selall"><input type="checkbox" class="cbx" id="d-all"${sel.length && sel.length === ok.length ? ' checked' : ''}> Select all</label>` +
     `<span class="pill"><b>${fmtN(D.list.length)}</b> draft${D.list.length === 1 ? '' : 's'} in ${esc(D.folder)}</span>` +
-    `<span class="pill"><b>${fmtN(sel.length)}</b> selected, ${fmtN(rcpts)} recipient${rcpts === 1 ? '' : 's'}</span>` +
-    (flagged ? `<span class="pill bad"><b>${flagged}</b> will be skipped (no recipient, or a reply)</span>` : '') + (D.loading ? '<span class="pill">Refreshing...</span>' : '');
+    (replies ? `<span class="pill reply">${ICON_REPLY}<b>${fmtN(replies)}</b> ${replies === 1 ? 'reply' : 'replies'}</span>` : '') +
+    `<span class="pill"><b>${fmtN(sel.length)}</b> selected${selReplies ? ` (${fmtN(selReplies)} ${selReplies === 1 ? 'reply' : 'replies'})` : ''}, ${fmtN(rcpts)} recipient${rcpts === 1 ? '' : 's'}</span>` +
+    (flagged ? `<span class="pill bad"><b>${flagged}</b> will be skipped (no recipient)</span>` : '') + (D.loading ? '<span class="pill">Refreshing...</span>' : '');
   const all = $('#d-all'); if (all) all.indeterminate = sel.length > 0 && sel.length < ok.length;
   $('#d-list').innerHTML = D.list.map(d => {
-    const flag = !d.recipients.length || d.unreadable || !!d.replyBlocked;
+    const flag = !d.recipients.length || d.unreadable;
     const first = [...d.to, ...d.cc, ...d.bcc][0];
     const more = d.recipients.length - 1;
     const who = first ? `${esc(addrShort(first))}${more > 0 ? ` <small>+${more}</small>` : ''}` : '<span style="color:var(--fail)">No recipient</span>';
     const tags = [];
-    if (flag) tags.push(`<span class="tag bad">${d.unreadable ? 'Could not be read' : d.replyBlocked ? 'Reply, Letterhead won\'t send it' : 'No recipient, will be skipped'}</span>`);
+    if (flag) tags.push(`<span class="tag bad">${d.unreadable ? 'Could not be read' : 'No recipient, will be skipped'}</span>`);
     if (d.cc.length) tags.push(`<span class="tag cc">Cc ${d.cc.length}</span>`);
     if (d.bcc.length) tags.push(`<span class="tag cc">Bcc ${d.bcc.length}</span>`);
     d.attachments.forEach(a => tags.push(`<span class="tag">${esc(a.filename)} &middot; ${fmtSize(a.size)}</span>`));
-    return `<div class="drow${D.focus === d.uid ? ' focus' : ''}${flag ? ' flag' : ''}" data-uid="${d.uid}">
+    return `<div class="drow${D.focus === d.uid ? ' focus' : ''}${flag ? ' flag' : ''}${d.isReply ? ' is-reply' : ''}" data-uid="${d.uid}">
       <input type="checkbox" class="cbx" data-sel="${d.uid}"${D.sel.has(d.uid) && !flag ? ' checked' : ''}${flag ? ' disabled' : ''} aria-label="Select draft">
-      <div style="min-width:0"><div class="who">${who}</div><div class="subj">${d.subject ? esc(d.subject) : '<span style="color:var(--ink-3)">(no subject)</span>'}</div><div class="snip">${esc(d.snippet) || '&nbsp;'}</div>${tags.length ? `<div class="tags">${tags.join('')}</div>` : ''}</div>
+      <div style="min-width:0"><div class="who">${d.isReply ? replyBadge('Reply') : ''}<span class="who-name">${who}</span></div><div class="subj">${d.subject ? esc(d.subject) : '<span style="color:var(--ink-3)">(no subject)</span>'}</div><div class="snip">${esc(d.snippet) || '&nbsp;'}</div>${tags.length ? `<div class="tags">${tags.join('')}</div>` : ''}</div>
       <div class="meta"><span>${fmtWhen(d.date)}</span></div></div>`;
   }).join('');
   renderDraftPreview();
   sendBtn.disabled = !sel.length;
-  sendBtn.textContent = sel.length ? `Send ${fmtN(sel.length)} draft${sel.length === 1 ? '' : 's'}` : 'Send selected';
+  sendBtn.textContent = sel.length ? `Send ${fmtN(sel.length)} draft${sel.length === 1 ? '' : 's'}${selReplies ? ` (${fmtN(selReplies)} ${selReplies === 1 ? 'reply' : 'replies'})` : ''}` : 'Send selected';
 }
 function renderDraftPreview() {
   const d = D.list.find(x => x.uid === D.focus), el = $('#d-pv');
@@ -513,7 +518,7 @@ function renderDraftPreview() {
   if (d.cc.length) rows.push(['Cc', line(d.cc)]);
   if (d.bcc.length) rows.push(['Bcc', line(d.bcc)]);
   rows.push(['Subject', `<span class="pv-subj">${esc(d.subject) || '<span class="ph">(no subject)</span>'}</span>`]);
-  el.innerHTML = `<div class="stamp" aria-hidden="true"><div class="stamp-in">DRAFT</div></div><dl class="hdrs">${rows.map(r => `<dt>${r[0]}</dt><dd>${r[1]}</dd>`).join('')}</dl>
+  el.innerHTML = `<div class="stamp${d.isReply ? ' reply' : ''}" aria-hidden="true"><div class="stamp-in">${d.isReply ? 'REPLY' : 'DRAFT'}</div></div>${d.isReply ? `<div class="pv-reply-bar">${ICON_REPLY}<span>Reply</span></div>` : ''}<dl class="hdrs">${rows.map(r => `<dt>${r[0]}</dt><dd>${r[1]}</dd>`).join('')}</dl>
     <div class="pv-body">${esc(d.text || '') || '<span class="ph">(empty body)</span>'}</div>
     ${d.attachments.length ? `<div class="pv-attach">${d.attachments.map(a => `<span>Attached: ${esc(a.filename)}</span>`).join('')}</div>` : ''}
     ${d.hasHtml ? '<div class="htmlnote">Formatted version included. It is sent exactly as written, this preview shows the plain text.</div>' : ''}`;
@@ -550,12 +555,13 @@ $$('.mode').forEach(m => m.addEventListener('click', e => { if (e.target.closest
 
 $$('#s-source button').forEach(b => b.addEventListener('click', () => { S.source = b.dataset.source; renderSetupInfo(); if (S.source === 'drafts' && (D.stale || !D.loaded)) loadDrafts().then(renderSetupInfo); }));
 function draftChecks() {
-  const a = S.account, sel = selectedDrafts(), flagged = D.list.length - sendableDrafts().length, rc = sel.reduce((n, d) => n + d.recipients.length, 0);
+  const a = S.account, sel = selectedDrafts(), selReplies = sel.filter(d => d.isReply).length, flagged = D.list.length - sendableDrafts().length, rc = sel.reduce((n, d) => n + d.recipients.length, 0);
   const c = [];
   c.push(a && a.hasPassword ? { k: 'ok', t: 'Account connected', d: (a.fromName ? a.fromName + ', ' : '') + (a.alias || a.email || a.user) } : { k: 'no', t: 'No account connected', d: '<a href="#" data-go="account">Connect one</a>', html: true });
   if (!D.loaded) c.push({ k: 'no', t: 'Drafts not loaded', d: '<a href="#" data-go="drafts">Open the Drafts tab</a>', html: true });
-  else c.push(sel.length ? { k: 'ok', t: `${fmtN(sel.length)} draft${sel.length === 1 ? '' : 's'} selected`, d: `${fmtN(rc)} recipient${rc === 1 ? '' : 's'} across To, Cc and Bcc` } : { k: 'no', t: 'No drafts selected', d: '<a href="#" data-go="drafts">Pick some on the Drafts tab</a>', html: true });
-  if (flagged) c.push({ k: 'warn', t: `${flagged} draft${flagged === 1 ? '' : 's'} skipped (no recipient, or a reply)`, d: 'Left in your Drafts folder, not sent' });
+  else c.push(sel.length ? { k: 'ok', t: `${fmtN(sel.length)} draft${sel.length === 1 ? '' : 's'} selected${selReplies ? ` (${fmtN(selReplies)} ${selReplies === 1 ? 'reply' : 'replies'})` : ''}`, d: `${fmtN(rc)} recipient${rc === 1 ? '' : 's'} across To, Cc and Bcc` } : { k: 'no', t: 'No drafts selected', d: '<a href="#" data-go="drafts">Pick some on the Drafts tab</a>', html: true });
+  if (selReplies) c.push({ k: 'ok', t: `${fmtN(selReplies)} ${selReplies === 1 ? 'reply' : 'replies'} included`, d: 'Threaded with the original conversation' });
+  if (flagged) c.push({ k: 'warn', t: `${flagged} draft${flagged === 1 ? '' : 's'} skipped (no recipient)`, d: 'Left in your Drafts folder, not sent' });
   c.push({ k: 'ok', t: 'Sent as written', d: 'Subject, body, formatting and attachments come straight from each draft' });
   c.push({ k: 'ok', t: S.settings.delDraft ? 'Drafts are removed after sending' : 'Drafts are kept after sending', d: D.gmail ? 'Gmail files a copy in Sent by itself' : (S.settings.saveSent && D.sentFolder ? `A copy is saved to ${D.sentFolder}` : 'No copy is saved to Sent') });
   return c;
@@ -583,7 +589,8 @@ function renderSetupInfo() {
   const rc = isD ? sel.reduce((t, d) => t + d.recipients.length, 0) : n;
   const pace = S.send.mode === 'burst' ? 'All at once' : `One every ${S.send.every} ${S.send.unit === 'min' ? (S.send.every == 1 ? 'minute' : 'minutes') : (S.send.every == 1 ? 'second' : 'seconds')}${S.send.jitter ? `, varied by up to ${S.send.jitter}%` : ''}`;
   const est = S.send.mode === 'burst' ? 'Depends on your server, usually a second or two each' : n > 1 ? 'About ' + fmtDur((Math.min(n, left) - 1) * intervalMs()) : 'Immediate';
-  $('#s-glance').innerHTML = (isD ? `<dt>Drafts</dt><dd>${fmtN(n)}</dd>` : '') + `<dt>Recipients</dt><dd>${fmtN(rc)}</dd><dt>Pace</dt><dd>${esc(pace)}</dd><dt>Time to finish</dt><dd>${esc(est)}</dd><dt>Cap room</dt><dd>${cap ? `${fmtN(left)} of ${fmtN(cap)} left in the last 24 hours` : 'No cap set'}</dd>`;
+  const selReplies = isD ? sel.filter(d => d.isReply).length : 0;
+  $('#s-glance').innerHTML = (isD ? `<dt>Drafts</dt><dd>${fmtN(n)}</dd>` + (selReplies ? `<dt>Replies</dt><dd>${replyBadge(`${fmtN(selReplies)} of ${fmtN(n)}`, true)}</dd>` : '') : '') + `<dt>Recipients</dt><dd>${fmtN(rc)}</dd><dt>Pace</dt><dd>${esc(pace)}</dd><dt>Time to finish</dt><dd>${esc(est)}</dd><dt>Cap room</dt><dd>${cap ? `${fmtN(left)} of ${fmtN(cap)} left in the last 24 hours` : 'No cap set'}</dd>`;
   $('#s-capwarn').innerHTML = cap && rc > left ? `<div>Your daily cap leaves room for ${fmtN(left)} more. Sending will pause after that, and you can resume once the 24 hour window frees up.</div>` : '';
   const blockers = cs.filter(x => x.k === 'no').length;
   $('#s-start').disabled = blockers > 0 || n === 0;
@@ -642,7 +649,8 @@ const fmtTime = t => t ? new Date(t).toLocaleTimeString([], { hour: 'numeric', m
 function rowHtml(it) {
   const name = it.fields.first_name || it.fields.name ? esc([it.fields.first_name || it.fields.name, it.fields.first_name ? it.fields.last_name : ''].filter(Boolean).join(' ')) : '';
   const label = { queued: 'Waiting', sending: 'Sending', sent: 'Sent', failed: 'Failed', skipped: 'Skipped', blocked: 'Blocked (reply)' }[it.status];
-  const second = S.runSource === 'drafts' ? esc(it.fields.subject || '') : name;
+  const isReply = !!(it.meta && it.meta.isReply) || !!(it.fields && it.fields.isReply);
+  const second = S.runSource === 'drafts' ? `${isReply ? replyBadge('Reply', true) + ' ' : ''}${esc(it.fields.subject || '')}` : name;
   return `<td class="n">${it.id + 1}</td><td class="rcpt">${esc(it.email)}${it.error ? `<span class="sub-err">${esc(it.error)}</span>` : ''}${it.note && !it.error ? `<span class="sub-note">${esc(it.note.charAt(0).toUpperCase() + it.note.slice(1))}</span>` : ''}</td><td class="${S.runSource === 'drafts' ? 'rcpt' : ''}">${second}</td><td><span class="st ${it.status}">${label}</span></td><td class="time">${fmtTime(it.sentAt)}</td>`;
 }
 function renderRunTable() {
@@ -680,11 +688,12 @@ $('#s-start').addEventListener('click', async () => {
   const list = isD ? selectedDrafts() : validRecipients();
   if (!list.length) return;
   const pace = S.send.mode === 'burst' ? 'all at once' : `one every ${S.send.every} ${S.send.unit === 'min' ? 'min' : 'sec'}`;
-  const what = isD ? `${list.length} draft${list.length === 1 ? '' : 's'}` : `${list.length} email${list.length === 1 ? '' : 's'}`;
+  const selReplies = isD ? list.filter(d => d.isReply).length : 0;
+  const what = isD ? `${list.length} draft${list.length === 1 ? '' : 's'}${selReplies ? ` (${selReplies} ${selReplies === 1 ? 'reply' : 'replies'})` : ''}` : `${list.length} email${list.length === 1 ? '' : 's'}`;
   if (!confirm(`Send ${what} from ${S.account.alias || S.account.email || S.account.user}, ${pace}?${isD && S.settings.delDraft ? ' Each draft is removed after it sends.' : ''}`)) return;
   const base = { mode: S.send.mode, intervalMs: intervalMs(), jitterPct: S.send.jitter, dailyCap: Number(S.settings.cap) || 0 };
   const cfg = isD
-    ? { ...base, source: 'drafts', recipients: list.map(d => ({ email: d.recipients[0] + (d.recipients.length > 1 ? ` +${d.recipients.length - 1}` : ''), fields: { subject: d.subject }, meta: { uid: d.uid, recipients: d.recipients } })),
+    ? { ...base, source: 'drafts', recipients: list.map(d => ({ email: d.recipients[0] + (d.recipients.length > 1 ? ` +${d.recipients.length - 1}` : ''), fields: { subject: d.subject, isReply: !!d.isReply }, meta: { uid: d.uid, messageId: d.messageId, subject: d.subject, recipients: d.recipients, isReply: !!d.isReply, inReplyTo: d.inReplyTo || null } })),
         draftsCfg: { folder: D.folder, sentFolder: D.sentFolder, gmail: D.gmail, deleteDraft: !!S.settings.delDraft, saveSent: !!S.settings.saveSent } }
     : { ...base, template: tplForSend(), recipients: list.map(r => ({ email: r.email, fields: r.fields })) };
   S.runSource = isD ? 'drafts' : 'merge';
@@ -789,7 +798,7 @@ function batchHtml(b) {
   return `<div class="card batch ${live ? 'live' : ''} ${b.status === 'missed' ? 'missed' : ''} ${fin ? 'finished' : ''}" id="batch-${b.id}">
     <div class="cal"><span class="m">${esc(month)}</span><span class="d">${z.d}</span><span class="t">${esc(fmtClock(b.scheduledAt, tz))}</span></div>
     <div class="b-main"><div class="b-name">${esc(b.name)} <span class="bp ${b.status}">${STATUS_LABEL[b.status] || b.status}</span></div>
-      <div class="b-meta"><span>${b.kind === 'drafts' ? 'Drafts' : 'Mail merge'}</span><span class="sep">/</span><span>${batchCount(b)}</span><span class="sep">/</span><span>${esc(paceText(b))}</span>${tz !== SYS_TZ ? `<span class="sep">/</span><span>${esc(tzAbbr(b.scheduledAt, tz))}</span>` : ''}${b.lidClosed ? '<span class="sep">/</span><span>Lid closed allowed</span>' : ''}</div>
+      <div class="b-meta"><span>${b.kind === 'drafts' ? 'Drafts' : 'Mail merge'}</span><span class="sep">/</span><span>${batchCount(b)}</span>${b.replyCount ? `<span class="sep">/</span>${replyBadge(`${fmtN(b.replyCount)} ${b.replyCount === 1 ? 'reply' : 'replies'}`, true)}` : ''}<span class="sep">/</span><span>${esc(paceText(b))}</span>${tz !== SYS_TZ ? `<span class="sep">/</span><span>${esc(tzAbbr(b.scheduledAt, tz))}</span>` : ''}${b.lidClosed ? '<span class="sep">/</span><span>Lid closed allowed</span>' : ''}</div>
       <div class="b-sub ${subK}">${sub}</div>${bar}
       <div class="b-acts">${acts.join('')}</div></div>
     <div class="b-right">${right}</div></div>`;
@@ -847,7 +856,7 @@ function snapshotMerge() {
   return { recipients: validRecipients().map(r => ({ email: r.email, fields: r.fields })), columns: S.columns, subject: S.draft.subject, body: S.draft.body, attachments: (S.draft.attachments || []).filter(a => !a.missing).map(a => a.path), sourceName: S.sourceName || '' };
 }
 function snapshotDrafts() {
-  return { folder: D.folder, sentFolder: D.sentFolder, gmail: D.gmail, items: selectedDrafts().map(d => ({ uid: d.uid, messageId: d.messageId, subject: d.subject, recipients: d.recipients })) };
+  return { folder: D.folder, sentFolder: D.sentFolder, gmail: D.gmail, items: selectedDrafts().map(d => ({ uid: d.uid, messageId: d.messageId, subject: d.subject, recipients: d.recipients, isReply: !!d.isReply, inReplyTo: d.inReplyTo || null })) };
 }
 function defaultName(kind, content) {
   if (kind === 'drafts') { const n = (content.items || []).length; return n ? `${n} draft${n === 1 ? '' : 's'}` : 'Drafts'; }
@@ -893,9 +902,10 @@ function renderEditor() {
     else w = `<b>${fmtN(n)} recipient${n === 1 ? '' : 's'}</b>${m.sourceName ? ` from ${esc(m.sourceName)}` : ''}, letter <b>${esc(String(m.subject).slice(0, 70))}</b>${att ? `, ${att} attachment${att === 1 ? '' : 's'}` : ''}.<br>${E.id ? 'This is the copy saved with the batch.' : 'A copy of your current list and letter is saved with this batch, so later edits on those tabs do not change it.'}`;
   } else {
     const d = E.drafts || { items: [] }, n = (d.items || []).length, rc = (d.items || []).reduce((t, x) => t + x.recipients.length, 0);
+    const rep = (d.items || []).filter(x => x.isReply || x.replyBlocked).length;
     if (!D.loaded && !E.id && D.loading) w = 'Loading your drafts…';
     else if (!n) w = `<span class="bad">No drafts selected.</span> Pick the drafts for this batch on the <a href="#" data-be-go="drafts">Drafts</a> tab, then come back.`;
-    else w = `<b>${fmtN(n)} draft${n === 1 ? '' : 's'}</b> to ${fmtN(rc)} recipient${rc === 1 ? '' : 's'}: ${esc(d.items.slice(0, 3).map(x => x.subject || '(no subject)').join(', '))}${n > 3 ? `, and ${n - 3} more` : ''}.<br>Each one is read fresh from your Drafts folder when it sends, so small edits you make before then go out too.`;
+    else w = `<b>${fmtN(n)} draft${n === 1 ? '' : 's'}</b>${rep ? ` ${replyBadge(`${fmtN(rep)} ${rep === 1 ? 'reply' : 'replies'}`, true)}` : ''} to ${fmtN(rc)} recipient${rc === 1 ? '' : 's'}: ${esc(d.items.slice(0, 3).map(x => x.subject || '(no subject)').join(', '))}${n > 3 ? `, and ${n - 3} more` : ''}.<br>Each one is read fresh from your Drafts folder when it sends, so small edits you make before then go out too.`;
   }
   if (E.id && !E.started && E.status !== 'sending') w += `<div><button type="button" class="ghost sm" id="be-refresh">Replace with what is on the ${E.kind === 'drafts' ? 'Drafts tab' : 'Recipients and Letter tabs'} now</button></div>`;
   $('#be-what').innerHTML = w;

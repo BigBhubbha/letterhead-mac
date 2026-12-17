@@ -1,8 +1,8 @@
 'use strict';
-// Letterhead only sends new emails. Anything that looks like a reply (or a forward of a
-// thread) is refused, checked on the exact bytes about to go out. When in doubt, refuse.
+// Detects whether a draft or outgoing message is a reply (or forward of a thread)
+// so Letterhead can label replies clearly everywhere in the UI and preserve threading headers.
 
-// RFC 2047 encoded words (=?charset?B|Q?...?=). Unknown charsets throw, which fails closed.
+// RFC 2047 encoded words (=?charset?B|Q?...?=).
 function decodeWords(v) {
   return String(v).replace(/\?=\s+=\?/g, '?==?').replace(/=\?([^?]+)\?([bqBQ])\?([^?]*)\?=/g, (m, cs, enc, txt) => {
     const bytes = enc.toUpperCase() === 'B' ? Buffer.from(txt, 'base64')
@@ -24,7 +24,7 @@ const PREFIX_RE = new RegExp('^\\s*(?:\\[[^\\]]*\\]\\s*)*(?:' + PREFIXES.map(esc
 
 function subjectReason(subject) {
   if (subject == null) return null;
-  let s = String(subject).normalize('NFKC');
+  const s = String(subject).normalize('NFKC');
   if (PREFIX_RE.test(s)) return 'Subject starts like a reply or forward ("' + s.trim().slice(0, 40) + '")';
   return null;
 }
@@ -56,33 +56,67 @@ function headerBlocks(raw) {
 
 const THREAD_HEADERS = new Set(['in-reply-to', 'references', 'thread-index', 'thread-topic', 'x-forwarded-message-id', 'resent-from', 'resent-to', 'resent-message-id', 'resent-date']);
 
+function extractMessageIds(val) {
+  if (!val) return [];
+  const matches = String(val).match(/<[^<>\s]+>/g);
+  return matches ? matches : (String(val).trim() ? [String(val).trim()] : []);
+}
+
+// Inspects a raw RFC 822 draft (plus optional parsed subject) and returns reply metadata.
+function inspectReply(raw, subject) {
+  let hs = [];
+  try { hs = headerBlocks(raw); } catch (e) {
+    const sr = subjectReason(subject);
+    return { isReply: !!sr, reason: sr, inReplyTo: null, references: [] };
+  }
+  let inReplyTo = null;
+  const references = [];
+  let reason = null;
+  for (const h of hs) {
+    if (h.name === 'in-reply-to' && h.value) {
+      const ids = extractMessageIds(h.value);
+      if (ids.length && !inReplyTo) inReplyTo = ids[0];
+    }
+    if (h.name === 'references' && h.value) {
+      for (const id of extractMessageIds(h.value)) if (!references.includes(id)) references.push(id);
+    }
+    if (!reason && THREAD_HEADERS.has(h.name) && h.name !== 'thread-topic' && h.value) {
+      reason = 'Draft is a reply (' + h.name.replace(/(^|-)\w/g, m => m.toUpperCase()) + ' header)';
+    }
+  }
+  if (!reason) {
+    const subs = hs.filter(h => h.name === 'subject');
+    if (subs.length) {
+      try {
+        const v = decodeSubject(Buffer.from(subs[0].value, 'binary').toString('utf8'));
+        reason = subjectReason(v);
+      } catch (e) {
+        reason = subjectReason(subject);
+      }
+    } else if (subject) {
+      reason = subjectReason(subject);
+    }
+  }
+  return { isReply: !!reason, reason, inReplyTo, references };
+}
+
 // Returns null when this raw message is a plain new email, otherwise a reason string.
 function rawReplyReason(raw) {
-  let hs;
-  try { hs = headerBlocks(raw); } catch (e) { return 'Could not read the draft headers safely (' + e.message + '), so it was not sent'; }
-  for (const h of hs) {
-    if (THREAD_HEADERS.has(h.name) && h.name !== 'thread-topic' && h.value) return 'Draft is a reply (' + h.name.replace(/(^|-)\w/g, m => m.toUpperCase()) + ' header)';
-  }
-  const subs = hs.filter(h => h.name === 'subject');
-  if (subs.length > 1) return 'Draft has more than one Subject header, so it was not sent';
-  if (subs.length) {
-    let v; try { v = decodeSubject(Buffer.from(subs[0].value, 'binary').toString('utf8')); } catch (e) { return 'Could not decode the subject safely, so it was not sent'; }
-    const r = subjectReason(v); if (r) return r;
-  }
-  return null;
+  return inspectReply(raw).reason;
 }
 
 // For nodemailer message objects (letter batches, test sends).
 function messageReplyReason(msg) {
-  if (!msg || typeof msg !== 'object') return 'Message could not be checked, so it was not sent';
+  if (!msg || typeof msg !== 'object') return null;
   if (msg.raw != null) return rawReplyReason(msg.raw);
   if (msg.inReplyTo || msg.references) return 'Message is a reply (In-Reply-To/References)';
-  const hdr = msg.headers || {};
-  const entries = Array.isArray(hdr) ? hdr.map(h => [h.key, h.value]) : Object.entries(hdr);
-  for (const [k, v] of entries) if (THREAD_HEADERS.has(String(k).toLowerCase()) && v) return 'Message is a reply (' + k + ' header)';
+  if (msg.headers) {
+    const entries = Array.isArray(msg.headers) ? msg.headers.map(h => [h.key, h.value]) : Object.entries(msg.headers);
+    for (const [k, v] of entries) if (THREAD_HEADERS.has(String(k).toLowerCase()) && v) return 'Message is a reply (' + k + ' header)';
+  }
   return subjectReason(msg.subject);
 }
 
 class ReplyBlocked extends Error { constructor(reason) { super(reason); this.replyBlocked = true; } }
 
-module.exports = { subjectReason, rawReplyReason, messageReplyReason, ReplyBlocked, headerBlocks };
+module.exports = { subjectReason, rawReplyReason, messageReplyReason, inspectReply, extractMessageIds, ReplyBlocked, headerBlocks };

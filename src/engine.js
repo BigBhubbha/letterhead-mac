@@ -278,16 +278,14 @@ class Campaign extends EventEmitter {
         this._emit(item);
         try {
           const msg = this.o.messageBuilder ? await this.o.messageBuilder(item) : buildMessage(this.o.account, this.o.template, item.fields, item.email);
-          // last gate before SMTP: never send anything that looks like a reply
-          const why = guard.messageReplyReason(msg);
-          if (why) throw new guard.ReplyBlocked(why);
           const info = await transport.sendMail(msg);
           item.status = 'sent'; item.sentAt = Date.now(); item.messageId = info.messageId || null; item.error = null;
           sentThisRun++;
           this._consecutiveFails = 0;
           const weight = this.o.usageWeight ? this.o.usageWeight(item) : 1;
           if (this.o.usage) for (let w = 0; w < weight; w++) this.o.usage.record();
-          this._log('sent', 'Sent.', item);
+          const isReply = !!(item.meta && item.meta.isReply) || !!(item.fields && item.fields.isReply);
+          this._log('sent', isReply ? 'Reply sent.' : 'Sent.', item);
           if (this.o.afterSend) {
             this._emit(item);
             try { const notes = await this.o.afterSend(item, msg); if (notes && notes.length) { item.note = notes.join(', '); this._log('note', item.note.charAt(0).toUpperCase() + item.note.slice(1) + '.', item); } }
@@ -347,8 +345,6 @@ async function sendTest(acct, template, fields, factory) {
   try {
     const to = acct.fromEmail || acct.user;
     const msg = buildMessage(acct, template, fields, to);
-    const why = guard.messageReplyReason(msg);
-    if (why) return { ok: false, error: 'Letterhead only sends new emails, not replies. ' + why + '.' };
     msg.subject = '[Test] ' + msg.subject;
     const info = await t.sendMail(msg);
     return { ok: true, to, messageId: info.messageId };

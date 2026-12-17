@@ -92,7 +92,10 @@ class Scheduler extends EventEmitter {
   publicBatch(b) {
     const { items, merge, drafts, ...rest } = b;
     const stats = items ? countStats(items) : { total: b.kind === 'drafts' ? ((drafts && drafts.items) || []).length : ((merge && merge.recipients) || []).length };
-    return { ...rest, stats, queueAhead: b.status === 'queued' ? this.queueAhead(b) : null };
+    const replyCount = b.kind === 'drafts'
+      ? (items ? items.filter(it => it.meta && it.meta.isReply).length : ((drafts && drafts.items) || []).filter(x => x.isReply || x.replyBlocked).length)
+      : 0;
+    return { ...rest, stats, replyCount, queueAhead: b.status === 'queued' ? this.queueAhead(b) : null };
   }
   get(id) { return this.batches.find(b => b.id === id); }
   queueAhead(b) {
@@ -216,7 +219,10 @@ class Scheduler extends EventEmitter {
   startBatch(b) {
     let recipients;
     if (b.items) recipients = b.items.map(it => ({ ...it }));
-    else if (b.kind === 'drafts') recipients = (b.drafts.items || []).map(d => ({ email: d.recipients[0] + (d.recipients.length > 1 ? ` +${d.recipients.length - 1}` : ''), fields: { subject: d.subject }, meta: { uid: d.uid, messageId: d.messageId, subject: d.subject, recipients: d.recipients }, ...(d.replyBlocked ? { status: 'blocked', error: 'Blocked: ' + d.replyBlocked } : {}) }));
+    else if (b.kind === 'drafts') recipients = (b.drafts.items || []).map(d => {
+      const isReply = !!(d.isReply || d.replyBlocked);
+      return { email: d.recipients[0] + (d.recipients.length > 1 ? ` +${d.recipients.length - 1}` : ''), fields: { subject: d.subject, isReply }, meta: { uid: d.uid, messageId: d.messageId, subject: d.subject, recipients: d.recipients, isReply, inReplyTo: d.inReplyTo || null } };
+    });
     else recipients = (b.merge.recipients || []).filter(r => engine.isEmail(r.email)).map(r => ({ email: r.email, fields: r.fields }));
     const opts = {
       batchId: b.id, batchName: b.name, mode: b.mode, intervalMs: b.intervalMs, jitterPct: b.jitterPct, recipients,

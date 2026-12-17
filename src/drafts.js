@@ -108,7 +108,12 @@ async function summarize(uid, source, extra) {
     date: p.date ? p.date.getTime() : (extra && extra.internalDate ? new Date(extra.internalDate).getTime() : null),
     size: source.length,
     from: addrList(p.from)[0] || null,
-    replyBlocked: guard.rawReplyReason(source) || guard.subjectReason(p.subject) || null,
+    ...(() => {
+      const rep = guard.inspectReply(source, p.subject);
+      const inReplyTo = rep.inReplyTo || (p.inReplyTo ? String(p.inReplyTo).trim() : null);
+      const refs = rep.references.length ? rep.references : (Array.isArray(p.references) ? p.references : (p.references ? [p.references] : []));
+      return { isReply: rep.isReply, replyReason: rep.reason, inReplyTo, references: refs };
+    })(),
   };
 }
 
@@ -123,7 +128,7 @@ async function listDrafts(acct) {
       if (client.mailbox.exists > 0) {
         for await (const m of client.fetch('1:*', { uid: true, source: true, internalDate: true, flags: true })) {
           try { drafts.push(await summarize(m.uid, m.source, m)); }
-          catch (e) { drafts.push({ uid: m.uid, subject: '(could not read this draft)', to: [], cc: [], bcc: [], recipients: [], snippet: e.message, attachments: [], unreadable: true, replyBlocked: 'Could not be read, so it cannot be checked' }); }
+          catch (e) { drafts.push({ uid: m.uid, subject: '(could not read this draft)', to: [], cc: [], bcc: [], recipients: [], snippet: e.message, attachments: [], unreadable: true, isReply: false, replyReason: null, inReplyTo: null, references: [] }); }
         }
       }
     } finally { lock.release(); }
@@ -157,10 +162,22 @@ function prepareRaw(source, acct, now) {
   for (const l of lines) { if (/^[ \t]/.test(l) && blocks.length) blocks[blocks.length - 1] += '\r\n' + l; else if (l.length) blocks.push(l); }
   const kept = blocks.filter(b => !DROP.has(b.slice(0, b.indexOf(':')).trim().toLowerCase()));
   const hasFrom = kept.some(b => /^from\s*:/i.test(b));
+  const inReplyBlock = kept.find(b => /^in-reply-to\s*:/i.test(b));
+  const refsBlock = kept.find(b => /^references\s*:/i.test(b));
   const fromAddr = acct.fromEmail || acct.user;
   const domain = String(fromAddr).split('@')[1] || 'letterhead.local';
   const extra = [`Date: ${rfc2822Date(now || new Date())}`, `Message-ID: <${crypto.randomUUID()}@${domain}>`];
   if (!hasFrom) extra.push('From: ' + (acct.fromName ? `"${String(acct.fromName).replace(/"/g, '')}" <${fromAddr}>` : fromAddr));
+  // Ensure RFC 5322 threading completeness so Gmail and other clients always thread replies:
+  // if In-Reply-To is present without References, mirror it into References; if References is
+  // present without In-Reply-To, point In-Reply-To at the last referenced Message-ID.
+  if (inReplyBlock && !refsBlock) {
+    const ids = guard.extractMessageIds(inReplyBlock.slice(inReplyBlock.indexOf(':') + 1));
+    if (ids.length) extra.push('References: ' + ids.join(' '));
+  } else if (refsBlock && !inReplyBlock) {
+    const ids = guard.extractMessageIds(refsBlock.slice(refsBlock.indexOf(':') + 1));
+    if (ids.length) extra.push('In-Reply-To: ' + ids[ids.length - 1]);
+  }
   const out = [...extra, ...kept].join('\r\n') + '\r\n\r\n' + (nl === '\n' ? body.replace(/\r?\n/g, '\r\n') : body);
   return Buffer.from(out, 'binary');
 }
@@ -177,11 +194,18 @@ async function fetchDraftSource(acct, folder, uid, hint) {
         if (hint.messageId) uids = (await client.search({ header: { 'message-id': hint.messageId } }, { uid: true })) || [];
         if (!uids.length && hint.subject) {
           const cand = (await client.search({ subject: hint.subject }, { uid: true })) || [];
+          const matched = [];
           for (const u of cand) {
             const c = await client.fetchOne(String(u), { uid: true, source: true }, { uid: true });
             const sum = c && c.source ? await summarize(u, c.source) : null;
-            if (sum && sum.subject === hint.subject && sameSet(sum.recipients, hint.recipients || [])) uids.push(u);
+            if (sum && sum.subject === hint.subject && sameSet(sum.recipients, hint.recipients || [])) matched.push({ u, sum });
           }
+          let narrowed = matched;
+          if (narrowed.length > 1 && hint.inReplyTo) {
+            const byThread = narrowed.filter(x => x.sum.inReplyTo === hint.inReplyTo);
+            if (byThread.length) narrowed = byThread;
+          }
+          uids = narrowed.map(x => x.u);
           if (uids.length > 1) throw Object.assign(new Error('More than one draft matches this one now. Refresh the batch from the Drafts tab.'), { gone: true });
         }
         if (uids.length) m = await client.fetchOne(String(uids[uids.length - 1]), { uid: true, source: true }, { uid: true });
@@ -226,22 +250,22 @@ function campaignHooks(account, cfg) {
   return {
     messageBuilder: async item => {
       const m = item.meta;
-      if (!m || (!m.uid && !m.messageId && !m.subject)) throw new guard.ReplyBlocked('This queued draft has no saved details to check it with, so it was not sent. It is still in Gmail.');
+      if (!m || (!m.uid && !m.messageId && !m.subject)) throw Object.assign(new Error('This queued draft has no saved details to find it in Drafts.'), { gone: true });
       let got;
       try { got = await fetchDraftSource(account, cfg.folder, item.meta.uid, item.meta); } catch (e) { throw wrap(e); }
-      // check the draft as it is right now, not as it was when the batch was made
-      let why = guard.rawReplyReason(got.source);
-      if (why) throw new guard.ReplyBlocked(why + '. Left in your Drafts, not sent.');
       let now;
-      try { now = await summarize(got.uid, got.source); } catch (e) { throw new guard.ReplyBlocked('Could not read this draft safely, so it was not sent.'); }
-      if (now.replyBlocked) throw new guard.ReplyBlocked(now.replyBlocked + '. Left in your Drafts, not sent.');
+      try { now = await summarize(got.uid, got.source); } catch (e) { throw Object.assign(new Error('Could not read this draft.'), { gone: true }); }
       if (!now.recipients.length) throw Object.assign(new Error('This draft has no recipient now. Add one in your mail app, then retry.'), { gone: true });
-      item.meta.recipients = now.recipients; item.meta.uid = got.uid;
+      const seen = new Set();
+      const uniqueRcpts = now.recipients.filter(a => { const k = String(a).toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
+      item.meta.recipients = uniqueRcpts;
+      item.meta.uid = got.uid;
+      item.meta.isReply = !!now.isReply;
+      item.meta.inReplyTo = now.inReplyTo || null;
+      if (item.fields) item.fields.isReply = !!now.isReply;
       const raw = prepareRaw(got.source, account);
-      why = guard.rawReplyReason(raw);
-      if (why) throw new guard.ReplyBlocked(why + '. Left in your Drafts, not sent.');
       Object.defineProperty(item, '_raw', { value: raw, configurable: true, writable: true, enumerable: false });
-      return { envelope: { from: account.fromEmail || account.user, to: item.meta.recipients }, raw };
+      return { envelope: { from: account.fromEmail || account.user, to: uniqueRcpts }, raw };
     },
     afterSend: async item => {
       const raw = item._raw; delete item._raw;
