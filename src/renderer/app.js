@@ -465,6 +465,11 @@ async function loadDrafts() {
 function renderNavDrafts() { $('#nav-drafts-count').textContent = D.loaded && D.list.length ? fmtN(D.list.length) : ''; }
 function draftState(html) { $('#d-state').innerHTML = html; $('#d-state').classList.remove('hidden'); $('#d-main').classList.add('hidden'); }
 function renderDrafts() {
+  const listTop = $('#d-list').scrollTop;
+  renderDraftsInner();
+  $('#d-list').scrollTop = listTop;
+}
+function renderDraftsInner() {
   const sendBtn = $('#d-send');
   sendBtn.disabled = true; sendBtn.textContent = 'Send selected';
   if (D.error === 'noacct') { $('#d-summary').innerHTML = ''; return draftState(`<svg viewBox="0 0 160 110" class="ill"><rect x="30" y="34" width="100" height="64" rx="6"/><path d="M30 46l14-20h72l14 20"/><path d="M62 66h36"/></svg><h3>Connect your account first</h3><p>Letterhead reads your Drafts folder with the same email address and app password you use for sending.</p><p style="margin-top:14px"><button class="primary" data-go="account">Go to Account</button></p>`); }
@@ -524,11 +529,137 @@ function renderDraftPreview() {
     ${d.hasHtml ? '<div class="htmlnote">Formatted version included. It is sent exactly as written, this preview shows the plain text.</div>' : ''}`;
 }
 $('#d-list').addEventListener('click', e => {
+  if (DS.suppressClick) { DS.suppressClick = false; e.preventDefault(); e.stopPropagation(); return; }
   const cb = e.target.closest('[data-sel]');
-  if (cb) { const u = Number(cb.dataset.sel); cb.checked ? D.sel.add(u) : D.sel.delete(u); renderDrafts(); return; }
+  if (cb) {
+    const u = Number(cb.dataset.sel);
+    if (e.shiftKey && shiftRangeDrafts(u)) return;
+    cb.checked ? D.sel.add(u) : D.sel.delete(u); DS.anchor = u; renderDrafts(); return;
+  }
   const row = e.target.closest('.drow[data-uid]'); if (!row) return;
   D.focus = Number(row.dataset.uid); $$('.drow').forEach(r => r.classList.toggle('focus', r === row)); renderDraftPreview();
 });
+
+/* ---------------- drafts: hold-and-drag multi-select and Shift+click ---------------- */
+const DS = { g: null, anchor: null, suppressClick: false, raf: 0 };
+const dsRows = () => $$('#d-list .drow[data-uid]');
+const dsSelectable = row => { const cb = row && row.querySelector('[data-sel]'); return !!(cb && !cb.disabled); };
+function paintDraftSelection() {
+  $$('#d-list .drow[data-uid]').forEach(row => {
+    const cb = row.querySelector('[data-sel]'); if (!cb || cb.disabled) return;
+    const on = D.sel.has(Number(row.dataset.uid));
+    cb.checked = on; row.classList.toggle('picked', on);
+  });
+  const ok = sendableDrafts(), sel = selectedDrafts();
+  const selReplies = sel.filter(d => d.isReply).length;
+  const rcpts = sel.reduce((n, d) => n + d.recipients.length, 0);
+  const pill = $$('#d-summary .pill').find(p => / selected/.test(p.textContent));
+  if (pill) pill.innerHTML = '<b>' + fmtN(sel.length) + '</b> selected' + (selReplies ? ' (' + fmtN(selReplies) + ' ' + (selReplies === 1 ? 'reply' : 'replies') + ')' : '') + ', ' + fmtN(rcpts) + ' recipient' + (rcpts === 1 ? '' : 's');
+  const all = $('#d-all');
+  if (all) { all.checked = !!sel.length && sel.length === ok.length; all.indeterminate = sel.length > 0 && sel.length < ok.length; }
+  const sendBtn = $('#d-send');
+  sendBtn.disabled = !sel.length;
+  sendBtn.textContent = sel.length ? 'Send ' + fmtN(sel.length) + ' draft' + (sel.length === 1 ? '' : 's') + (selReplies ? ' (' + fmtN(selReplies) + ' ' + (selReplies === 1 ? 'reply' : 'replies') + ')' : '') : 'Send selected';
+}
+function markPickedDrafts() { $$('#d-list .drow[data-uid]').forEach(row => row.classList.toggle('picked', dsSelectable(row) && D.sel.has(Number(row.dataset.uid)))); }
+new MutationObserver(markPickedDrafts).observe($('#d-list'), { childList: true });
+function shiftRangeDrafts(u) {
+  const rows = dsRows(), uids = rows.map(r => Number(r.dataset.uid));
+  const a = uids.indexOf(DS.anchor), b = uids.indexOf(u);
+  if (a < 0 || b < 0) return false;
+  const on = !D.sel.has(u);
+  for (let i = Math.min(a, b); i <= Math.max(a, b); i++) { if (!dsSelectable(rows[i])) continue; on ? D.sel.add(uids[i]) : D.sel.delete(uids[i]); }
+  renderDrafts();
+  return true;
+}
+function dsRowAt(x, y) {
+  const rows = dsRows(); if (!rows.length) return -1;
+  const list = $('#d-list').getBoundingClientRect();
+  const cy = Math.min(Math.max(y, list.top + 1), list.bottom - 1);
+  const cx = Math.min(Math.max(x, list.left + 1), list.right - 1);
+  const el = document.elementFromPoint(cx, cy);
+  const hit = el && el.closest && el.closest('#d-list .drow[data-uid]');
+  if (hit) return rows.indexOf(hit);
+  if (y <= rows[0].getBoundingClientRect().top) return 0;
+  for (let i = rows.length - 1; i >= 0; i--) if (y >= rows[i].getBoundingClientRect().top) return i;
+  return 0;
+}
+function dsApply(cur) {
+  const g = DS.g, rows = dsRows();
+  const lo = Math.min(g.anchorIdx, cur), hi = Math.max(g.anchorIdx, cur);
+  D.sel = new Set(g.base);
+  for (let i = lo; i <= hi; i++) {
+    const row = rows[i]; if (!dsSelectable(row)) continue;
+    const u = Number(row.dataset.uid);
+    g.on ? D.sel.add(u) : D.sel.delete(u);
+  }
+  g.cur = cur;
+  paintDraftSelection();
+}
+function dsBegin() {
+  const g = DS.g; if (!g || g.active) return;
+  g.active = true;
+  document.body.classList.add('drag-selecting');
+  DS.anchor = g.anchorUid;
+  dsApply(g.cur);
+  dsAutoScroll();
+}
+function dsAutoScroll() {
+  if (!DS.g || !DS.g.active) { DS.raf = 0; return; }
+  const g = DS.g, list = $('#d-list'), r = list.getBoundingClientRect(), edge = 40;
+  let dy = 0;
+  if (g.y < r.top + edge) dy = -Math.ceil((r.top + edge - g.y) / 3);
+  else if (g.y > r.bottom - edge) dy = Math.ceil((g.y - (r.bottom - edge)) / 3);
+  if (dy) {
+    const before = list.scrollTop; list.scrollTop += dy;
+    if (list.scrollTop !== before) { const i = dsRowAt(g.x, g.y); if (i >= 0 && i !== g.cur) dsApply(i); }
+  }
+  DS.raf = requestAnimationFrame(dsAutoScroll);
+}
+function dsEnd() {
+  const g = DS.g; if (!g) return;
+  DS.g = null;
+  if (DS.raf) { cancelAnimationFrame(DS.raf); DS.raf = 0; }
+  document.body.classList.remove('drag-selecting');
+  if (g.active) { DS.suppressClick = true; setTimeout(() => { DS.suppressClick = false; }, 0); renderDrafts(); }
+}
+$('#d-list').addEventListener('mousedown', e => {
+  if (e.button !== 0) return;
+  DS.suppressClick = false;
+  const row = e.target.closest('.drow[data-uid]'); if (!row || !dsSelectable(row)) return;
+  const cb = e.target.closest('[data-sel]');
+  if (cb && e.shiftKey) { e.preventDefault(); return; }
+  const rows = dsRows(), idx = rows.indexOf(row), uid = Number(row.dataset.uid);
+  const wasOn = D.sel.has(uid);
+  DS.g = { anchorIdx: idx, anchorUid: uid, on: !wasOn, fromCheckbox: !!cb, active: false, cur: idx, x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, base: null };
+  if (cb) {
+    /* checkbox press toggles right away, then dragging paints the same action across the swept rows */
+    e.preventDefault();
+    wasOn ? D.sel.delete(uid) : D.sel.add(uid);
+    DS.g.base = new Set(D.sel);
+    DS.anchor = uid;
+    dsBegin();
+  } else {
+    DS.g.base = new Set(D.sel);
+  }
+});
+window.addEventListener('mousemove', e => {
+  const g = DS.g; if (!g) return;
+  if (!(e.buttons & 1)) { dsEnd(); return; }
+  g.x = e.clientX; g.y = e.clientY;
+  const i = dsRowAt(e.clientX, e.clientY);
+  if (!g.active) {
+    const moved = Math.hypot(e.clientX - g.sx, e.clientY - g.sy) > 5;
+    if (moved || (i >= 0 && i !== g.anchorIdx)) dsBegin(); else return;
+  }
+  if (i >= 0 && i !== g.cur) dsApply(i);
+});
+window.addEventListener('mouseup', dsEnd);
+window.addEventListener('pointerup', dsEnd);
+window.addEventListener('blur', dsEnd);
+window.addEventListener('pointercancel', dsEnd);
+$('#d-list').addEventListener('dragstart', e => { if (DS.g) e.preventDefault(); });
+$('#d-summary').addEventListener('change', () => { DS.anchor = null; });
 $('#d-summary').addEventListener('change', e => { if (e.target.id === 'd-all') { D.sel = e.target.checked ? new Set(sendableDrafts().map(d => d.uid)) : new Set(); renderDrafts(); } });
 $('#d-state').addEventListener('click', e => { const a = e.target.closest('[data-go]'); if (a) go(a.dataset.go); });
 $('#d-refresh').addEventListener('click', () => loadDrafts());

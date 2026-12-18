@@ -735,3 +735,8 @@ mark.ph{background:var(--amber-soft);color:var(--amber);border-radius:4px;paddin
 
 /* no endless animations when the user asks for less motion */
 @media (prefers-reduced-motion: reduce){*{animation:none!important;transition:none!important}}
+
+/* drafts: selected rows and drag selection */
+.drow.picked{box-shadow:inset 0 0 0 999px color-mix(in srgb,var(--accent) 7%,transparent)}
+.drow.is-reply.picked{box-shadow:inset 0 0 0 999px color-mix(in srgb,var(--reply) 8%,transparent)}
+body.drag-selecting,body.drag-selecting *{user-select:none!important;-webkit-user-select:none!important;cursor:default!important}
